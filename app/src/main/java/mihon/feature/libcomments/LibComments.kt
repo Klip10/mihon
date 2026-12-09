@@ -39,11 +39,10 @@ data class LibComment(
     val createdAtMillis: Long,
 )
 
-/** A reply placed in its thread: [depth] 1 answers the root, [replyTo] names whom it answers below that. */
+/** A reply placed in its thread; [depth] 1 answers the root. */
 data class Reply(
     val comment: LibComment,
     val depth: Int,
-    val replyTo: String?,
 )
 
 data class RootComment(
@@ -145,15 +144,10 @@ private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Rep
     val children = replies
         .sortedBy { it.createdAt }
         .groupBy { reply -> reply.parentId?.takeIf { it in ids } ?: root.id }
-    val names = (replies + root).associate { it.id to it.user?.username.orEmpty() }
     val result = mutableListOf<Reply>()
     fun visit(parentId: Long, depth: Int) {
         children[parentId].orEmpty().forEach { reply ->
-            result += Reply(
-                comment = reply.toLibComment(),
-                depth = depth,
-                replyTo = names[parentId].takeIf { depth > 1 },
-            )
+            result += Reply(comment = reply.toLibComment(), depth = depth)
             visit(reply.id, depth + 1)
         }
     }

@@ -207,7 +207,7 @@ fun CommentsColumn(state: PageCommentsState, modifier: Modifier = Modifier) {
 
 private const val REPLIES_STEP = 10
 
-// Deeper threads stop indenting so replies keep a readable width; the "↪ name" line still says whom they answer.
+// Deeper threads stop indenting so replies keep a readable width.
 private const val MAX_REPLY_INDENT = 4
 
 @Composable
@@ -251,14 +251,6 @@ private fun ReplyItem(reply: Reply, imageHeaders: Headers) {
                 }
             },
     ) {
-        if (reply.replyTo != null) {
-            Text(
-                text = "↪ ${reply.replyTo}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-        }
         CommentItem(
             comment = reply.comment,
             imageHeaders = imageHeaders,
