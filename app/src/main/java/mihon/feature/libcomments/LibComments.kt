@@ -30,18 +30,25 @@ enum class CommentSort(val apiValue: String) {
 
 data class LibComment(
     val id: Long,
+    val userId: Long?,
     val userName: String,
     val avatarUrl: String?,
     val html: String,
     val likes: Int,
     val dislikes: Int,
     val createdAtMillis: Long,
-    val level: Int,
+)
+
+/** A reply placed in its thread: [depth] 1 answers the root, [replyTo] names whom it answers below that. */
+data class Reply(
+    val comment: LibComment,
+    val depth: Int,
+    val replyTo: String?,
 )
 
 data class RootComment(
     val comment: LibComment,
-    val replies: List<LibComment>,
+    val replies: List<Reply>,
 )
 
 data class CommentsPage(
@@ -106,7 +113,7 @@ class LibCommentsRepository(private val source: HttpSource) {
             comments = response.data.root.map { root ->
                 RootComment(
                     comment = root.toLibComment(),
-                    replies = repliesByRoot[root.id].orEmpty().map { it.toLibComment() },
+                    replies = threadReplies(root, repliesByRoot[root.id].orEmpty()),
                 )
             },
             hasNextPage = response.meta.hasNextPage,
@@ -129,6 +136,31 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 }
 
+/**
+ * Orders a root's replies as a thread, each answer right under what it answers and in time order. The site sends
+ * them flat; ones whose parent is missing (deleted) hang off the root.
+ */
+private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Reply> {
+    val ids = replies.mapTo(HashSet()) { it.id }
+    val children = replies
+        .sortedBy { it.createdAt }
+        .groupBy { reply -> reply.parentId?.takeIf { it in ids } ?: root.id }
+    val names = (replies + root).associate { it.id to it.user?.username.orEmpty() }
+    val result = mutableListOf<Reply>()
+    fun visit(parentId: Long, depth: Int) {
+        children[parentId].orEmpty().forEach { reply ->
+            result += Reply(
+                comment = reply.toLibComment(),
+                depth = depth,
+                replyTo = names[parentId].takeIf { depth > 1 },
+            )
+            visit(reply.id, depth + 1)
+        }
+    }
+    visit(root.id, 1)
+    return result
+}
+
 @Serializable
 private class ChapterResponse(val data: ChapterDto) {
     @Serializable
@@ -148,14 +180,14 @@ private class CommentsResponse(val data: Data, val meta: Meta) {
 private class CommentDto(
     val id: Long,
     @SerialName("root_id") val rootId: Long? = null,
-    @SerialName("comment_level") val level: Int = 0,
+    @SerialName("parent_comment") val parentId: Long? = null,
     val comment: String = "",
     @SerialName("created_at_ts") val createdAt: Long = 0,
     val user: User? = null,
     val votes: Votes? = null,
 ) {
     @Serializable
-    class User(val username: String = "", val avatar: Avatar? = null)
+    class User(val id: Long? = null, val username: String = "", val avatar: Avatar? = null)
 
     @Serializable
     class Avatar(val url: String? = null)
@@ -165,12 +197,12 @@ private class CommentDto(
 
     fun toLibComment() = LibComment(
         id = id,
+        userId = user?.id,
         userName = user?.username.orEmpty(),
         avatarUrl = user?.avatar?.url,
         html = comment,
         likes = votes?.up ?: 0,
         dislikes = votes?.down ?: 0,
         createdAtMillis = createdAt,
-        level = level,
     )
 }

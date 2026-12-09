@@ -36,6 +36,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.fromHtml
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
@@ -80,7 +83,8 @@ class PageCommentsState(
     var hasNextPage by mutableStateOf(true)
         private set
 
-    val expanded = mutableStateMapOf<Long, Boolean>()
+    /** How many replies each expanded root shows; long threads open a few at a time. */
+    val shownReplies = mutableStateMapOf<Long, Int>()
 
     private var listPage = 0
     private var loadJob: Job? = null
@@ -95,7 +99,7 @@ class PageCommentsState(
         loadJob?.cancel()
         isLoading = false
         comments.clear()
-        expanded.clear()
+        shownReplies.clear()
         listPage = 0
         hasNextPage = true
         error = null
@@ -122,7 +126,11 @@ class PageCommentsState(
     }
 
     fun toggleReplies(commentId: Long) {
-        if (expanded.remove(commentId) == null) expanded[commentId] = true
+        if (shownReplies.remove(commentId) == null) shownReplies[commentId] = REPLIES_STEP
+    }
+
+    fun showMoreReplies(commentId: Long) {
+        shownReplies[commentId] = (shownReplies[commentId] ?: 0) + REPLIES_STEP
     }
 }
 
@@ -197,28 +205,65 @@ fun CommentsColumn(state: PageCommentsState, modifier: Modifier = Modifier) {
     }
 }
 
+private const val REPLIES_STEP = 10
+
+// Deeper threads stop indenting so replies keep a readable width; the "↪ name" line still says whom they answer.
+private const val MAX_REPLY_INDENT = 4
+
 @Composable
 private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
     Column {
         CommentItem(root.comment, state.repository.imageHeaders)
         if (root.replies.isNotEmpty()) {
-            val isExpanded = state.expanded[root.comment.id] == true
-            TextButton(
-                onClick = { state.toggleReplies(root.comment.id) },
-                modifier = Modifier.padding(start = 52.dp),
-            ) {
-                Text(if (isExpanded) "Скрыть ответы" else "Показать ответы (${root.replies.size})")
+            val shown = state.shownReplies[root.comment.id]
+            if (shown != null) {
+                root.replies.take(shown).forEach { reply ->
+                    ReplyItem(reply, state.repository.imageHeaders)
+                }
             }
-            if (isExpanded) {
-                root.replies.forEach { reply ->
-                    CommentItem(
-                        comment = reply,
-                        imageHeaders = state.repository.imageHeaders,
-                        modifier = Modifier.padding(start = (24 * reply.level.coerceIn(1, 3)).dp),
-                    )
+            Row(modifier = Modifier.padding(start = 52.dp)) {
+                if (shown != null && shown < root.replies.size) {
+                    TextButton(onClick = { state.showMoreReplies(root.comment.id) }) {
+                        Text("Ещё ответы (${root.replies.size - shown})")
+                    }
+                }
+                TextButton(onClick = { state.toggleReplies(root.comment.id) }) {
+                    Text(if (shown != null) "Скрыть ответы" else "Показать ответы (${root.replies.size})")
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ReplyItem(reply: Reply, imageHeaders: Headers) {
+    val lineColor = MaterialTheme.colorScheme.outlineVariant
+    val indent = reply.depth.coerceAtMost(MAX_REPLY_INDENT)
+    Column(
+        modifier = Modifier
+            .padding(start = (18 * indent + 16).dp)
+            .drawBehind {
+                // One thread line per level, at the left of each indent step.
+                val step = 18.dp.toPx()
+                repeat(indent) { level ->
+                    val x = -step * (level + 1) + step / 2
+                    drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.5.dp.toPx())
+                }
+            },
+    ) {
+        if (reply.replyTo != null) {
+            Text(
+                text = "↪ ${reply.replyTo}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+        CommentItem(
+            comment = reply.comment,
+            imageHeaders = imageHeaders,
+            horizontalPadding = 0.dp,
+        )
     }
 }
 
@@ -271,7 +316,12 @@ private fun CommentsHeader(state: PageCommentsState) {
 }
 
 @Composable
-private fun CommentItem(comment: LibComment, imageHeaders: Headers, modifier: Modifier = Modifier) {
+private fun CommentItem(
+    comment: LibComment,
+    imageHeaders: Headers,
+    modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 16.dp,
+) {
     val context = LocalContext.current
     val avatarRequest = remember(comment.avatarUrl) {
         ImageRequest.Builder(context)
@@ -282,7 +332,7 @@ private fun CommentItem(comment: LibComment, imageHeaders: Headers, modifier: Mo
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(start = horizontalPadding, end = 16.dp, top = 8.dp, bottom = 8.dp),
     ) {
         AsyncImage(
             model = avatarRequest,
