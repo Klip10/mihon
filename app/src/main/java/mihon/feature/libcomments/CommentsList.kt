@@ -40,6 +40,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -209,18 +212,32 @@ fun CommentsColumn(state: PageCommentsState, modifier: Modifier = Modifier) {
 
 private const val REPLIES_STEP = 10
 
-// Deeper threads stop indenting so replies keep a readable width.
-private const val MAX_REPLY_INDENT = 4
+private val ROOT_AVATAR = 36.dp
+private val REPLY_AVATAR = 28.dp
+private val REPLY_INDENT = 30.dp
+private val ITEM_START = 16.dp
+private val ITEM_TOP = 8.dp
+
+/** Center of the avatar of a comment at [depth], 0 being the root; tree lines run down from here. */
+private fun avatarCenterX(depth: Int): Dp =
+    if (depth == 0) ITEM_START + ROOT_AVATAR / 2 else ITEM_START + REPLY_INDENT * depth + REPLY_AVATAR / 2
 
 @Composable
 private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
+    val shown = state.shownReplies[root.comment.id]
+    val lineColor = MaterialTheme.colorScheme.outline
     Column {
-        CommentItem(root.comment, state.repository)
+        CommentItem(
+            comment = root.comment,
+            repository = state.repository,
+            modifier = Modifier.drawBehind {
+                if (shown != null) drawLineDown(avatarCenterX(0), ITEM_TOP + ROOT_AVATAR, lineColor)
+            },
+        )
         if (root.replies.isNotEmpty()) {
-            val shown = state.shownReplies[root.comment.id]
             if (shown != null) {
                 root.replies.take(shown).forEach { reply ->
-                    ReplyItem(reply, state.repository)
+                    ReplyItem(reply, state.repository, lineColor)
                 }
             }
             Row(modifier = Modifier.padding(start = 52.dp)) {
@@ -238,27 +255,46 @@ private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
 }
 
 @Composable
-private fun ReplyItem(reply: Reply, repository: LibCommentsRepository) {
-    val lineColor = MaterialTheme.colorScheme.outlineVariant
-    val indent = reply.depth.coerceAtMost(MAX_REPLY_INDENT)
-    Column(
-        modifier = Modifier
-            .padding(start = (18 * indent + 16).dp)
-            .drawBehind {
-                // One thread line per level, at the left of each indent step.
-                val step = 18.dp.toPx()
-                repeat(indent) { level ->
-                    val x = -step * (level + 1) + step / 2
-                    drawLine(lineColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.5.dp.toPx())
-                }
-            },
-    ) {
-        CommentItem(
-            comment = reply.comment,
-            repository = repository,
-            horizontalPadding = 0.dp,
-        )
+private fun ReplyItem(reply: Reply, repository: LibCommentsRepository, lineColor: Color) {
+    CommentItem(
+        comment = reply.comment,
+        repository = repository,
+        horizontalPadding = ITEM_START + REPLY_INDENT * reply.depth,
+        avatarSize = REPLY_AVATAR,
+        replyTo = reply.replyTo,
+        modifier = Modifier.drawBehind { drawReplyConnectors(reply, lineColor) },
+    )
+}
+
+private fun DrawScope.drawLineDown(x: Dp, fromY: Dp, color: Color) {
+    drawLine(color, Offset(x.toPx(), fromY.toPx()), Offset(x.toPx(), size.height), strokeWidth = 1.5.dp.toPx())
+}
+
+/**
+ * Tree lines for one reply row: lines of ancestors that continue below, an elbow from the parent into this
+ * reply's avatar (straight through when siblings follow), and a line down to this reply's own answers.
+ */
+private fun DrawScope.drawReplyConnectors(reply: Reply, color: Color) {
+    val stroke = 1.5.dp.toPx()
+    reply.continuedLevels.forEachIndexed { index, continued ->
+        if (continued) {
+            val x = avatarCenterX(index).toPx()
+            drawLine(color, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
+        }
     }
+    val x = avatarCenterX(reply.depth - 1).toPx()
+    val avatarCenterY = (ITEM_TOP + REPLY_AVATAR / 2).toPx()
+    val avatarLeft = (ITEM_START + REPLY_INDENT * reply.depth).toPx()
+    val radius = 10.dp.toPx()
+    val elbow = Path().apply {
+        moveTo(x, 0f)
+        lineTo(x, avatarCenterY - radius)
+        quadraticTo(x, avatarCenterY, x + radius, avatarCenterY)
+        lineTo(avatarLeft, avatarCenterY)
+    }
+    drawPath(elbow, color, style = Stroke(width = stroke))
+    if (!reply.isLast) drawLine(color, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
+    if (reply.hasChildren) drawLineDown(avatarCenterX(reply.depth), ITEM_TOP + REPLY_AVATAR, color)
 }
 
 @Composable
@@ -311,13 +347,18 @@ private fun CommentsHeader(state: PageCommentsState) {
 
 /** Tapping the avatar briefly shows the gender set in the user's profile, or a dash when it isn't set. */
 @Composable
-private fun GenderAvatar(avatarRequest: ImageRequest, userId: Long?, repository: LibCommentsRepository) {
+private fun GenderAvatar(
+    avatarRequest: ImageRequest,
+    userId: Long?,
+    repository: LibCommentsRepository,
+    size: Dp,
+) {
     val scope = rememberCoroutineScope()
     var badge by remember { mutableStateOf<Gender?>(null) }
     var showing by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(size)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(enabled = userId != null) {
@@ -366,7 +407,9 @@ private fun CommentItem(
     comment: LibComment,
     repository: LibCommentsRepository,
     modifier: Modifier = Modifier,
-    horizontalPadding: Dp = 16.dp,
+    horizontalPadding: Dp = ITEM_START,
+    avatarSize: Dp = ROOT_AVATAR,
+    replyTo: String? = null,
 ) {
     val imageHeaders = repository.imageHeaders
     val context = LocalContext.current
@@ -379,13 +422,20 @@ private fun CommentItem(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = horizontalPadding, end = 16.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = horizontalPadding, end = 16.dp, top = ITEM_TOP, bottom = 8.dp),
     ) {
-        GenderAvatar(avatarRequest, comment.userId, repository)
+        GenderAvatar(avatarRequest, comment.userId, repository, avatarSize)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             val dateColor = MaterialTheme.colorScheme.onSurfaceVariant
             val dateFont = MaterialTheme.typography.labelSmall.fontSize
+            if (replyTo != null) {
+                Text(
+                    text = "↪ $replyTo",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             // One text, so a long name wraps whole and the date follows it instead of floating beside it.
             Text(
                 text = buildAnnotatedString {

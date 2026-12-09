@@ -41,10 +41,19 @@ data class LibComment(
     val createdAtMillis: Long,
 )
 
-/** A reply placed in its thread; [depth] 1 answers the root. */
+/**
+ * A reply placed in its thread, with what's needed to draw tree connectors: [depth] 1 answers the root,
+ * [isLast] it is the last answer to its parent, [hasChildren] answers to it follow, and [continuedLevels] holds
+ * whether each ancestor (depth 1 first) still has answers after this one, so its line runs past this reply.
+ */
 data class Reply(
     val comment: LibComment,
     val depth: Int,
+    val isLast: Boolean,
+    val hasChildren: Boolean,
+    val continuedLevels: List<Boolean>,
+    /** Whom it answers, only when that is deeper than shown and so not the comment it hangs under. */
+    val replyTo: String?,
 )
 
 data class RootComment(
@@ -148,23 +157,48 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 }
 
+/** Deeper answers line up at this depth, like on the site, so replies keep a readable width. */
+const val MAX_REPLY_DEPTH = 3
+
 /**
  * Orders a root's replies as a thread, each answer right under what it answers and in time order. The site sends
- * them flat; ones whose parent is missing (deleted) hang off the root.
+ * them flat; ones whose parent is missing (deleted) hang off the root. Below [MAX_REPLY_DEPTH] a whole branch is
+ * listed at that depth in reading order.
  */
 private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Reply> {
     val ids = replies.mapTo(HashSet()) { it.id }
     val children = replies
         .sortedBy { it.createdAt }
-        .groupBy { reply -> reply.parentId?.takeIf { it in ids } ?: root.id }
+        .groupBy { reply -> reply.parentId?.takeIf { it in ids && it != reply.id } ?: root.id }
+    val visited = HashSet<Long>()
+    fun branch(parentId: Long): List<CommentDto> = children[parentId].orEmpty()
+        .filter { visited.add(it.id) }
+        .flatMap { listOf(it) + branch(it.id) }
+
+    val names = (replies + root).associate { it.id to it.user?.username.orEmpty() }
     val result = mutableListOf<Reply>()
-    fun visit(parentId: Long, depth: Int) {
-        children[parentId].orEmpty().forEach { reply ->
-            result += Reply(comment = reply.toLibComment(), depth = depth)
-            visit(reply.id, depth + 1)
+    fun visit(parentId: Long, depth: Int, continued: List<Boolean>) {
+        val shown = if (depth < MAX_REPLY_DEPTH) {
+            children[parentId].orEmpty().filter { visited.add(it.id) }
+        } else {
+            branch(parentId)
+        }
+        shown.forEachIndexed { i, reply ->
+            val isLast = i == shown.lastIndex
+            val hasChildren = depth < MAX_REPLY_DEPTH && !children[reply.id].isNullOrEmpty()
+            val realParent = reply.parentId?.takeIf { it in ids } ?: root.id
+            result += Reply(
+                comment = reply.toLibComment(),
+                depth = depth,
+                isLast = isLast,
+                hasChildren = hasChildren,
+                continuedLevels = continued,
+                replyTo = names[realParent].takeIf { realParent != parentId },
+            )
+            if (depth < MAX_REPLY_DEPTH) visit(reply.id, depth + 1, continued + !isLast)
         }
     }
-    visit(root.id, 1)
+    visit(root.id, 1, emptyList())
     return result
 }
 
