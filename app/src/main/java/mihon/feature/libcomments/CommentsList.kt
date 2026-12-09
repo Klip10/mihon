@@ -1,6 +1,7 @@
 package mihon.feature.libcomments
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,7 @@ import eu.kanade.presentation.util.relativeTimeSpanString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.Headers
 import org.jsoup.Jsoup
@@ -213,12 +215,12 @@ private const val MAX_REPLY_INDENT = 4
 @Composable
 private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
     Column {
-        CommentItem(root.comment, state.repository.imageHeaders)
+        CommentItem(root.comment, state.repository)
         if (root.replies.isNotEmpty()) {
             val shown = state.shownReplies[root.comment.id]
             if (shown != null) {
                 root.replies.take(shown).forEach { reply ->
-                    ReplyItem(reply, state.repository.imageHeaders)
+                    ReplyItem(reply, state.repository)
                 }
             }
             Row(modifier = Modifier.padding(start = 52.dp)) {
@@ -236,7 +238,7 @@ private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
 }
 
 @Composable
-private fun ReplyItem(reply: Reply, imageHeaders: Headers) {
+private fun ReplyItem(reply: Reply, repository: LibCommentsRepository) {
     val lineColor = MaterialTheme.colorScheme.outlineVariant
     val indent = reply.depth.coerceAtMost(MAX_REPLY_INDENT)
     Column(
@@ -253,7 +255,7 @@ private fun ReplyItem(reply: Reply, imageHeaders: Headers) {
     ) {
         CommentItem(
             comment = reply.comment,
-            imageHeaders = imageHeaders,
+            repository = repository,
             horizontalPadding = 0.dp,
         )
     }
@@ -307,13 +309,66 @@ private fun CommentsHeader(state: PageCommentsState) {
     }
 }
 
+/** Tapping the avatar briefly shows the gender set in the user's profile, or a dash when it isn't set. */
+@Composable
+private fun GenderAvatar(avatarRequest: ImageRequest, userId: Long?, repository: LibCommentsRepository) {
+    val scope = rememberCoroutineScope()
+    var badge by remember { mutableStateOf<Gender?>(null) }
+    var showing by remember { mutableStateOf(false) }
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(enabled = userId != null) {
+                if (userId == null || showing) return@clickable
+                showing = true
+                scope.launch {
+                    badge = try {
+                        repository.getUserGender(userId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Gender.Unknown
+                    }
+                    delay(1500)
+                    showing = false
+                    badge = null
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        AsyncImage(
+            model = avatarRequest,
+            contentDescription = null,
+            modifier = Modifier.matchParentSize(),
+        )
+        if (showing) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(Color.Black.copy(alpha = 0.6f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (badge) {
+                    null -> CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Color.White)
+                    Gender.Male -> Text("♂", color = Color(0xFF64B5F6), style = MaterialTheme.typography.titleLarge)
+                    Gender.Female -> Text("♀", color = Color(0xFFF48FB1), style = MaterialTheme.typography.titleLarge)
+                    Gender.Unknown -> Text("—", color = Color.White, style = MaterialTheme.typography.titleLarge)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CommentItem(
     comment: LibComment,
-    imageHeaders: Headers,
+    repository: LibCommentsRepository,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 16.dp,
 ) {
+    val imageHeaders = repository.imageHeaders
     val context = LocalContext.current
     val avatarRequest = remember(comment.avatarUrl) {
         ImageRequest.Builder(context)
@@ -326,14 +381,7 @@ private fun CommentItem(
             .fillMaxWidth()
             .padding(start = horizontalPadding, end = 16.dp, top = 8.dp, bottom = 8.dp),
     ) {
-        AsyncImage(
-            model = avatarRequest,
-            contentDescription = null,
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-        )
+        GenderAvatar(avatarRequest, comment.userId, repository)
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             val dateColor = MaterialTheme.colorScheme.onSurfaceVariant

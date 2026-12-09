@@ -23,6 +23,8 @@ fun Source?.isLibSource(): Boolean {
     return LIB_HOSTS.any { it in host || it in source.name.lowercase() }
 }
 
+enum class Gender { Male, Female, Unknown }
+
 enum class CommentSort(val apiValue: String) {
     Popular("votes_up"),
     New("id"),
@@ -119,6 +121,16 @@ class LibCommentsRepository(private val source: HttpSource) {
         )
     }
 
+    suspend fun getUserGender(userId: Long): Gender {
+        genders[userId]?.let { return it }
+        val label = get<UserResponse>("$API_DOMAIN/api/user/$userId?fields[]=gender").data.gender?.label.orEmpty()
+        return when {
+            label.startsWith("Муж", ignoreCase = true) -> Gender.Male
+            label.startsWith("Жен", ignoreCase = true) -> Gender.Female
+            else -> Gender.Unknown
+        }.also { genders[userId] = it }
+    }
+
     private suspend fun getChapterId(chapterUrl: String): Long {
         chapterIds[chapterUrl]?.let { return it }
         return get<ChapterResponse>("$API_DOMAIN/api/manga$chapterUrl").data.id
@@ -132,6 +144,7 @@ class LibCommentsRepository(private val source: HttpSource) {
 
     private companion object {
         val chapterIds = ConcurrentHashMap<String, Long>()
+        val genders = ConcurrentHashMap<Long, Gender>()
     }
 }
 
@@ -153,6 +166,15 @@ private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Rep
     }
     visit(root.id, 1)
     return result
+}
+
+@Serializable
+private class UserResponse(val data: UserDto) {
+    @Serializable
+    class UserDto(val gender: GenderDto? = null)
+
+    @Serializable
+    class GenderDto(val label: String? = null)
 }
 
 @Serializable
