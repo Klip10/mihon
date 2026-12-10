@@ -54,6 +54,8 @@ data class Reply(
     val continuedLevels: List<Boolean>,
     /** Whom it answers, only when that is deeper than shown and so not the comment it hangs under. */
     val replyTo: String?,
+    /** IDs of the replies it hangs under, depth 1 first; the root isn't included. */
+    val ancestors: List<Long>,
 )
 
 data class RootComment(
@@ -177,7 +179,7 @@ private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Rep
 
     val names = (replies + root).associate { it.id to it.user?.username.orEmpty() }
     val result = mutableListOf<Reply>()
-    fun visit(parentId: Long, depth: Int, continued: List<Boolean>) {
+    fun visit(parentId: Long, depth: Int, continued: List<Boolean>, ancestors: List<Long>) {
         val shown = if (depth < MAX_REPLY_DEPTH) {
             children[parentId].orEmpty().filter { visited.add(it.id) }
         } else {
@@ -194,11 +196,12 @@ private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Rep
                 hasChildren = hasChildren,
                 continuedLevels = continued,
                 replyTo = names[realParent].takeIf { realParent != parentId },
+                ancestors = ancestors,
             )
-            if (depth < MAX_REPLY_DEPTH) visit(reply.id, depth + 1, continued + !isLast)
+            if (depth < MAX_REPLY_DEPTH) visit(reply.id, depth + 1, continued + !isLast, ancestors + reply.id)
         }
     }
-    visit(root.id, 1, emptyList())
+    visit(root.id, 1, emptyList(), emptyList())
     return result
 }
 

@@ -2,6 +2,7 @@ package mihon.feature.libcomments
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -69,6 +71,7 @@ import kotlinx.coroutines.launch
 import okhttp3.Headers
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import kotlin.math.abs
 
 /** Comments of a chapter page or a manga, with paging, sort and replies. */
 @Stable
@@ -105,6 +108,7 @@ class PageCommentsState(
         isLoading = false
         comments.clear()
         shownReplies.clear()
+        collapsed.clear()
         listPage = 0
         hasNextPage = true
         error = null
@@ -132,6 +136,17 @@ class PageCommentsState(
 
     fun toggleReplies(commentId: Long) {
         if (shownReplies.remove(commentId) == null) shownReplies[commentId] = REPLIES_STEP
+    }
+
+    /** Replies whose own answers are folded away by a tap on their thread line. */
+    val collapsed = mutableStateMapOf<Long, Boolean>()
+
+    fun collapseBranch(replyId: Long) {
+        collapsed[replyId] = true
+    }
+
+    fun expandBranch(replyId: Long) {
+        collapsed.remove(replyId)
     }
 
     fun showMoreReplies(commentId: Long) {
@@ -226,27 +241,44 @@ private fun avatarCenterX(depth: Int): Dp =
 private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
     val shown = state.shownReplies[root.comment.id]
     val lineColor = MaterialTheme.colorScheme.outline
+    val rootId = root.comment.id
     Column {
         CommentItem(
             comment = root.comment,
             repository = state.repository,
-            modifier = Modifier.drawBehind {
-                if (shown != null) drawLineDown(avatarCenterX(0), ITEM_TOP + ROOT_AVATAR, lineColor)
-            },
+            modifier = Modifier
+                .drawBehind {
+                    if (shown != null) drawLineDown(avatarCenterX(0), ITEM_TOP + ROOT_AVATAR, lineColor)
+                }
+                .threadLineTaps(listOf(avatarCenterX(0) to rootId).takeIf { shown != null }.orEmpty()) {
+                    state.toggleReplies(rootId)
+                },
         )
         if (root.replies.isNotEmpty()) {
             if (shown != null) {
-                root.replies.take(shown).forEach { reply ->
-                    ReplyItem(reply, state.repository, lineColor)
-                }
+                root.replies.take(shown)
+                    .filter { reply -> reply.ancestors.none { state.collapsed[it] == true } }
+                    .forEach { reply ->
+                        ReplyItem(
+                            reply = reply,
+                            rootId = rootId,
+                            hiddenAnswers = if (state.collapsed[reply.comment.id] == true) {
+                                root.replies.count { reply.comment.id in it.ancestors }
+                            } else {
+                                0
+                            },
+                            state = state,
+                            lineColor = lineColor,
+                        )
+                    }
             }
             Row(modifier = Modifier.padding(start = 52.dp)) {
                 if (shown != null && shown < root.replies.size) {
-                    TextButton(onClick = { state.showMoreReplies(root.comment.id) }) {
+                    TextButton(onClick = { state.showMoreReplies(rootId) }) {
                         Text("Ещё ответы (${root.replies.size - shown})")
                     }
                 }
-                TextButton(onClick = { state.toggleReplies(root.comment.id) }) {
+                TextButton(onClick = { state.toggleReplies(rootId) }) {
                     Text(if (shown != null) "Скрыть ответы" else "Показать ответы (${root.replies.size})")
                 }
             }
@@ -254,17 +286,68 @@ private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
     }
 }
 
+/**
+ * A reply with its tree lines. Tapping a line folds the branch it belongs to; the root's line folds all replies.
+ * [hiddenAnswers] is how many answers under this reply are folded away, 0 when it isn't folded.
+ */
 @Composable
-private fun ReplyItem(reply: Reply, repository: LibCommentsRepository, lineColor: Color) {
-    CommentItem(
-        comment = reply.comment,
-        repository = repository,
-        horizontalPadding = ITEM_START + REPLY_INDENT * reply.depth,
-        avatarSize = REPLY_AVATAR,
-        replyTo = reply.replyTo,
-        modifier = Modifier.drawBehind { drawReplyConnectors(reply, lineColor) },
-    )
+private fun ReplyItem(
+    reply: Reply,
+    rootId: Long,
+    hiddenAnswers: Int,
+    state: PageCommentsState,
+    lineColor: Color,
+) {
+    val folded = hiddenAnswers > 0
+    val shownReply = if (folded) reply.copy(hasChildren = false) else reply
+    // The owner of the line at each depth: the root at 0, then the replies this one hangs under, then itself.
+    val owners = listOf(rootId) + reply.ancestors + reply.comment.id
+    val lines = buildList {
+        reply.continuedLevels.forEachIndexed { depth, continued ->
+            if (continued) add(avatarCenterX(depth) to owners[depth])
+        }
+        add(avatarCenterX(reply.depth - 1) to owners[reply.depth - 1])
+        if (shownReply.hasChildren) add(avatarCenterX(reply.depth) to reply.comment.id)
+    }
+    Column(
+        modifier = Modifier
+            .drawBehind { drawReplyConnectors(shownReply, lineColor) }
+            .threadLineTaps(lines) { owner ->
+                if (owner == rootId) state.toggleReplies(rootId) else state.collapseBranch(owner)
+            },
+    ) {
+        CommentItem(
+            comment = reply.comment,
+            repository = state.repository,
+            horizontalPadding = ITEM_START + REPLY_INDENT * reply.depth,
+            avatarSize = REPLY_AVATAR,
+            replyTo = reply.replyTo,
+        )
+        if (folded) {
+            TextButton(
+                onClick = { state.expandBranch(reply.comment.id) },
+                modifier = Modifier.padding(start = ITEM_START + REPLY_INDENT * reply.depth),
+            ) {
+                Text("Развернуть ветку ($hiddenAnswers)")
+            }
+        }
+    }
 }
+
+/** Calls [onTap] with the owner of the thread line tapped, if a tap lands close enough to one of [lines]. */
+private fun Modifier.threadLineTaps(lines: List<Pair<Dp, Long>>, onTap: (Long) -> Unit): Modifier =
+    if (lines.isEmpty()) {
+        this
+    } else {
+        pointerInput(lines) {
+            detectTapGestures { offset ->
+                val slop = 12.dp.toPx()
+                lines.minByOrNull { (x, _) -> abs(x.toPx() - offset.x) }
+                    ?.takeIf { (x, _) -> abs(x.toPx() - offset.x) <= slop }
+                    ?.let { (_, owner) -> onTap(owner) }
+            }
+        }
+    }
 
 private fun DrawScope.drawLineDown(x: Dp, fromY: Dp, color: Color) {
     drawLine(color, Offset(x.toPx(), fromY.toPx()), Offset(x.toPx(), size.height), strokeWidth = 1.5.dp.toPx())
