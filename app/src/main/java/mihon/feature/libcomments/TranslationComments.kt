@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -22,8 +23,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+
+private const val ALL_TRANSLATIONS = "all"
 
 /**
  * Comments of a page with a chip per translation of the chapter, when translations keep their own comments.
@@ -48,8 +53,19 @@ fun TranslationComments(
     }
     var selectedUrl by remember(chapterUrl) { mutableStateOf<String?>(null) }
     val other = translations.firstOrNull { !it.isCurrent && it.chapterUrl == selectedUrl }
+    val combined = selectedUrl == ALL_TRANSLATIONS && translations.size > 1
+    // Never shrink while switching or reloading, so the page above doesn't jump back into view.
+    val density = LocalDensity.current
+    var minHeight by remember(chapterUrl, pageNumber) { mutableStateOf(0.dp) }
 
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier
+            .heightIn(min = minHeight)
+            .onSizeChanged { size ->
+                val height = with(density) { size.height.toDp() }
+                if (height > minHeight) minHeight = height
+            },
+    ) {
         if (translations.size > 1) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -57,16 +73,23 @@ fun TranslationComments(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             ) {
+                FilterChip(
+                    selected = combined,
+                    onClick = { selectedUrl = ALL_TRANSLATIONS },
+                    label = { Text("Все вместе") },
+                )
                 translations.forEach { translation ->
                     FilterChip(
-                        selected = if (translation.isCurrent) other == null else other == translation,
+                        selected = if (translation.isCurrent) other == null && !combined else other == translation,
                         onClick = { selectedUrl = translation.chapterUrl.takeUnless { translation.isCurrent } },
                         label = { Text(if (translation.isCurrent) "${translation.name} · этот" else translation.name) },
                     )
                 }
             }
         }
-        if (other == null) {
+        if (combined) {
+            content(rememberCombinedCommentsState(repository, translations, chapterUrl, pageNumber))
+        } else if (other == null) {
             content(rememberPageCommentsState(repository, chapterUrl, pageNumber))
         } else {
             OtherTranslationComments(repository, chapterUrl, other, pageNumber, content)

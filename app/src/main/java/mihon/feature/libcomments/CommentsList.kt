@@ -171,6 +171,23 @@ fun rememberPageCommentsState(
 }
 
 @Composable
+fun rememberCombinedCommentsState(
+    repository: LibCommentsRepository,
+    translations: List<Translation>,
+    chapterUrl: String,
+    pageNumber: Int,
+): PageCommentsState {
+    val scope = rememberCoroutineScope()
+    val state = remember(translations, chapterUrl, pageNumber) {
+        PageCommentsState(repository, "Комментарии · стр. $pageNumber · все переводы", scope) { sort, listPage ->
+            repository.getCombinedPageComments(translations, chapterUrl, pageNumber, sort, listPage)
+        }
+    }
+    LaunchedEffect(state) { state.reload() }
+    return state
+}
+
+@Composable
 fun rememberMangaCommentsState(repository: LibCommentsRepository, mangaUrl: String): PageCommentsState {
     val scope = rememberCoroutineScope()
     val state = remember(mangaUrl) {
@@ -246,6 +263,7 @@ private fun RootCommentItem(root: RootComment, state: PageCommentsState) {
         CommentItem(
             comment = root.comment,
             repository = state.repository,
+            translation = root.translation,
             modifier = Modifier
                 .drawBehind {
                     if (shown != null) drawLineDown(avatarCenterX(0), ITEM_TOP + ROOT_AVATAR, lineColor)
@@ -493,6 +511,7 @@ private fun CommentItem(
     horizontalPadding: Dp = ITEM_START,
     avatarSize: Dp = ROOT_AVATAR,
     replyTo: String? = null,
+    translation: String? = null,
 ) {
     val imageHeaders = repository.imageHeaders
     val context = LocalContext.current
@@ -526,6 +545,7 @@ private fun CommentItem(
                     append("  ")
                     withStyle(SpanStyle(color = dateColor, fontSize = dateFont)) {
                         append(relativeTimeSpanString(comment.createdAtMillis))
+                        if (translation != null) append(" · $translation")
                     }
                 },
                 style = MaterialTheme.typography.labelLarge,

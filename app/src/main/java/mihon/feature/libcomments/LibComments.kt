@@ -103,6 +103,8 @@ data class Reply(
 data class RootComment(
     val comment: LibComment,
     val replies: List<Reply>,
+    /** The translation it was left on, set only where several translations' comments are mixed. */
+    val translation: String? = null,
 )
 
 data class CommentsPage(
@@ -218,6 +220,33 @@ class LibCommentsRepository(private val source: HttpSource) {
         }
         val distinct = translations.distinctBy { getChapterId(it.chapterUrl) }
         return if (distinct.size < 2) emptyList() else distinct
+    }
+
+    /**
+     * Comments of every translation in [translations] for the page matching [pageNumber] of [chapterUrl], merged in
+     * [sort] order and tagged with their translation.
+     */
+    suspend fun getCombinedPageComments(
+        translations: List<Translation>,
+        chapterUrl: String,
+        pageNumber: Int,
+        sort: CommentSort,
+        listPage: Int,
+    ): CommentsPage {
+        val pages = translations.map { translation ->
+            val offset = if (translation.isCurrent) 0 else getPageOffset(chapterUrl, translation.chapterUrl)
+            val page = (pageNumber + offset).takeIf { it >= 1 }
+                ?: return@map CommentsPage(emptyList(), hasNextPage = false)
+            val result = getPageComments(translation.chapterUrl, page, sort, listPage)
+            result.copy(comments = result.comments.map { it.copy(translation = translation.name) })
+        }
+        val merged = pages.flatMap { it.comments }.let { comments ->
+            when (sort) {
+                CommentSort.Popular -> comments.sortedByDescending { it.comment.likes }
+                CommentSort.New -> comments.sortedByDescending { it.comment.createdAtMillis }
+            }
+        }
+        return CommentsPage(merged, hasNextPage = pages.any { it.hasNextPage })
     }
 
     /**
