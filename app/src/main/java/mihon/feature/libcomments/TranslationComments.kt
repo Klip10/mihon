@@ -28,8 +28,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 
-private const val ALL_TRANSLATIONS = "all"
-
 /**
  * Comments of a page with a chip per translation of the chapter, when translations keep their own comments.
  * Another translation's page is matched through [LibCommentsRepository.getPageOffset] and can be nudged by hand.
@@ -51,9 +49,14 @@ fun TranslationComments(
             emptyList()
         }
     }
-    var selectedUrl by remember(chapterUrl) { mutableStateOf<String?>(null) }
-    val other = translations.firstOrNull { !it.isCurrent && it.chapterUrl == selectedUrl }
-    val combined = selectedUrl == ALL_TRANSLATIONS && translations.size > 1
+    val preferences = rememberCommentsPreferences()
+    var picked by remember { mutableStateOf(preferences.translation) }
+    val other = translations.firstOrNull { !it.isCurrent && it.name == picked }
+    val combined = picked == CommentsPreferences.TRANSLATION_ALL && translations.size > 1
+    fun pick(choice: String) {
+        picked = choice
+        preferences.translation = choice
+    }
     // Never shrink while switching or reloading, so the page above doesn't jump back into view.
     val density = LocalDensity.current
     var minHeight by remember(chapterUrl, pageNumber) { mutableStateOf(0.dp) }
@@ -75,13 +78,15 @@ fun TranslationComments(
             ) {
                 FilterChip(
                     selected = combined,
-                    onClick = { selectedUrl = ALL_TRANSLATIONS },
+                    onClick = { pick(CommentsPreferences.TRANSLATION_ALL) },
                     label = { Text("Все вместе") },
                 )
                 translations.forEach { translation ->
                     FilterChip(
                         selected = if (translation.isCurrent) other == null && !combined else other == translation,
-                        onClick = { selectedUrl = translation.chapterUrl.takeUnless { translation.isCurrent } },
+                        onClick = {
+                            pick(if (translation.isCurrent) CommentsPreferences.TRANSLATION_CURRENT else translation.name)
+                        },
                         label = { Text(if (translation.isCurrent) "${translation.name} · этот" else translation.name) },
                     )
                 }

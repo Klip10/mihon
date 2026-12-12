@@ -79,9 +79,10 @@ class PageCommentsState(
     val repository: LibCommentsRepository,
     val title: String,
     private val scope: CoroutineScope,
+    private val preferences: CommentsPreferences,
     private val load: suspend (sort: CommentSort, listPage: Int) -> CommentsPage,
 ) {
-    var sort by mutableStateOf(CommentSort.Popular)
+    var sort by mutableStateOf(preferences.sort)
         private set
     val comments = mutableStateListOf<RootComment>()
     var isLoading by mutableStateOf(false)
@@ -100,6 +101,7 @@ class PageCommentsState(
     fun changeSort(newSort: CommentSort) {
         if (newSort == sort) return
         sort = newSort
+        preferences.sort = newSort
         reload()
     }
 
@@ -161,8 +163,9 @@ fun rememberPageCommentsState(
     pageNumber: Int,
 ): PageCommentsState {
     val scope = rememberCoroutineScope()
+    val preferences = rememberCommentsPreferences()
     val state = remember(chapterUrl, pageNumber) {
-        PageCommentsState(repository, "Комментарии · стр. $pageNumber", scope) { sort, listPage ->
+        PageCommentsState(repository, "Комментарии · стр. $pageNumber", scope, preferences) { sort, listPage ->
             repository.getPageComments(chapterUrl, pageNumber, sort, listPage)
         }
     }
@@ -178,8 +181,10 @@ fun rememberCombinedCommentsState(
     pageNumber: Int,
 ): PageCommentsState {
     val scope = rememberCoroutineScope()
+    val preferences = rememberCommentsPreferences()
     val state = remember(translations, chapterUrl, pageNumber) {
-        PageCommentsState(repository, "Комментарии · стр. $pageNumber · все переводы", scope) { sort, listPage ->
+        val title = "Комментарии · стр. $pageNumber · все переводы"
+        PageCommentsState(repository, title, scope, preferences) { sort, listPage ->
             repository.getCombinedPageComments(translations, chapterUrl, pageNumber, sort, listPage)
         }
     }
@@ -190,8 +195,9 @@ fun rememberCombinedCommentsState(
 @Composable
 fun rememberMangaCommentsState(repository: LibCommentsRepository, mangaUrl: String): PageCommentsState {
     val scope = rememberCoroutineScope()
+    val preferences = rememberCommentsPreferences()
     val state = remember(mangaUrl) {
-        PageCommentsState(repository, "Комментарии к тайтлу", scope) { sort, listPage ->
+        PageCommentsState(repository, "Комментарии к тайтлу", scope, preferences) { sort, listPage ->
             repository.getMangaComments(mangaUrl, sort, listPage)
         }
     }
