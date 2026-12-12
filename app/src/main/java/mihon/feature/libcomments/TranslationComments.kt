@@ -85,7 +85,12 @@ fun TranslationComments(
                     FilterChip(
                         selected = if (translation.isCurrent) other == null && !combined else other == translation,
                         onClick = {
-                            pick(if (translation.isCurrent) CommentsPreferences.TRANSLATION_CURRENT else translation.name)
+                            val choice = if (translation.isCurrent) {
+                                CommentsPreferences.TRANSLATION_CURRENT
+                            } else {
+                                translation.name
+                            }
+                            pick(choice)
                         },
                         label = {
                             Text(if (translation.isCurrent) "${translation.name} · этот" else translation.name)
