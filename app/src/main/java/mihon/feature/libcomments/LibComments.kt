@@ -1,5 +1,7 @@
 package mihon.feature.libcomments
 
+import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.network.GET
@@ -8,13 +10,23 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.util.concurrent.ConcurrentHashMap
 import android.graphics.Color as AndroidColor
 
@@ -33,6 +45,7 @@ fun Source?.isLibSource(): Boolean {
 data class Translation(val name: String, val chapterUrl: String, val isCurrent: Boolean)
 
 private const val MAX_PAGE_OFFSET = 3
+private const val CACHE_TTL_MS = 10 * 60 * 1000L
 private const val COMPARED_PAGES = 6
 
 /** A 256-bit difference hash: whether each pixel of a 17x16 grey thumbnail is brighter than its right neighbour. */
@@ -119,6 +132,66 @@ class LibCommentsRepository(private val source: HttpSource) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /**
+     * The extension's client without its interceptors: they hold API calls to one a second, so comments queued
+     * behind page loads. The user's token, which one of them added, is added here from the extension's settings.
+     */
+    private val apiClient by lazy {
+        source.client.newBuilder()
+            .apply { interceptors().clear() }
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .apply { authorization()?.let { header("Authorization", it) } }
+                    .build()
+                chain.proceed(request)
+            }
+            .dispatcher(Dispatcher().apply { maxRequestsPerHost = 3 })
+            .build()
+    }
+
+    private fun authorization(): String? {
+        val preferences = Injekt.get<Application>().getSharedPreferences("source_${source.id}", Context.MODE_PRIVATE)
+        preferences.getString("bearer_token", null)?.takeIf { it.isNotBlank() }?.let { return "Bearer $it" }
+        val store = preferences.getString("TokenStore", null) ?: return null
+        return runCatching {
+            val token = json.parseToJsonElement(store).jsonObject.getValue("token").jsonObject
+            val type = token.getValue("token_type").jsonPrimitive.content
+            "$type ${token.getValue("access_token").jsonPrimitive.content}"
+        }.getOrNull()
+    }
+
+    /**
+     * Starts loading what the comments of a page will show, following the remembered sort and translation, so they
+     * are ready when the reader gets to them.
+     */
+    fun prefetch(chapterUrl: String, pageNumber: Int, preferences: CommentsPreferences) {
+        val sort = preferences.sort
+        val choice = preferences.translation
+        prefetchScope.launch {
+            try {
+                val translations = if (choice == CommentsPreferences.TRANSLATION_CURRENT) {
+                    emptyList()
+                } else {
+                    getTranslations(chapterUrl)
+                }
+                val other = translations.firstOrNull { !it.isCurrent && it.name == choice }
+                when {
+                    choice == CommentsPreferences.TRANSLATION_ALL && translations.isNotEmpty() ->
+                        getCombinedPageComments(translations, chapterUrl, pageNumber, sort, 1)
+                    other != null -> {
+                        val page = pageNumber + getPageOffset(chapterUrl, other.chapterUrl)
+                        if (page >= 1) getPageComments(other.chapterUrl, page, sort, 1)
+                    }
+                    else -> getPageComments(chapterUrl, pageNumber, sort, 1)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Best effort: opening the comments loads them again and shows the error.
+            }
+        }
+    }
+
     // The image host refuses requests that don't look like they come from the site.
     val imageHeaders: Headers by lazy {
         source.headers.newBuilder()
@@ -133,13 +206,26 @@ class LibCommentsRepository(private val source: HttpSource) {
         pageNumber: Int,
         sort: CommentSort,
         listPage: Int,
-    ): CommentsPage = getComments(
-        postId = getChapterId(chapterUrl),
-        postType = "chapter",
-        sort = sort,
-        listPage = listPage,
-        pageNumber = pageNumber,
-    )
+    ): CommentsPage {
+        suspend fun load() = getComments(
+            postId = getChapterId(chapterUrl),
+            postType = "chapter",
+            sort = sort,
+            listPage = listPage,
+            pageNumber = pageNumber,
+        )
+        if (listPage != 1) return load()
+        // First pages are shared with prefetching, and reused for a while when coming back to a page.
+        val now = System.currentTimeMillis()
+        val entry = commentCache.compute("$chapterUrl|$pageNumber|$sort") { _, cached ->
+            if (cached != null && now - cached.first < CACHE_TTL_MS && !cached.second.isCancelled) {
+                cached
+            } else {
+                now to prefetchScope.async { load() }
+            }
+        }!!
+        return entry.second.await()
+    }
 
     /** [mangaUrl] is the extension's manga URL, `/<id>--<slug>`. */
     suspend fun getMangaComments(mangaUrl: String, sort: CommentSort, listPage: Int): CommentsPage {
@@ -291,12 +377,14 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 
     private suspend inline fun <reified T> get(url: String): T {
-        val body = source.client.newCall(GET(url, source.headers)).awaitSuccess().use { it.body.string() }
+        val body = apiClient.newCall(GET(url, source.headers)).awaitSuccess().use { it.body.string() }
         return json.decodeFromString(body)
     }
 
     private companion object {
         val chapterIds = ConcurrentHashMap<String, Long>()
+        val commentCache = ConcurrentHashMap<String, Pair<Long, Deferred<CommentsPage>>>()
+        val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val chapterLists = ConcurrentHashMap<String, List<ChaptersResponse.ChapterDto>>()
         val offsets = ConcurrentHashMap<String, Int>()
         val genders = ConcurrentHashMap<Long, Gender>()

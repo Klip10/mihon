@@ -114,7 +114,9 @@ import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
+import mihon.feature.libcomments.CommentsPreferences
 import mihon.feature.libcomments.CommentsSheet
+import mihon.feature.libcomments.commentsTarget
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
@@ -768,6 +770,11 @@ class ReaderActivity : BaseActivity() {
      */
     fun onPageSelected(page: ReaderPage) {
         viewModel.onPageSelected(page)
+        // Comments opened from the menu, as in the continuous strip, start loading as soon as their page shows.
+        val target = page.commentsTarget()
+        if (target != null) {
+            viewModel.commentsRepository?.prefetch(target.chapterUrl, target.pageNumber, CommentsPreferences(this))
+        }
     }
 
     /**

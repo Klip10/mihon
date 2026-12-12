@@ -37,9 +37,11 @@ fun ReaderPage.commentsTarget(): PageCommentsTarget? {
  */
 class PageCommentsView(
     context: Context,
-    repository: LibCommentsRepository,
+    private val repository: LibCommentsRepository,
     collapsible: Boolean,
 ) {
+    private val preferences = CommentsPreferences(context)
+
     val target: MutableState<PageCommentsTarget?> = mutableStateOf(null)
     private var active by mutableStateOf(false)
 
@@ -65,6 +67,7 @@ class PageCommentsView(
             active = false
         }
         target.value = newTarget
+        if (newTarget != null) repository.prefetch(newTarget.chapterUrl, newTarget.pageNumber, preferences)
     }
 
     fun activate() {
