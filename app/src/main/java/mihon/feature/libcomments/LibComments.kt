@@ -1,15 +1,22 @@
 package mihon.feature.libcomments
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.concurrent.ConcurrentHashMap
+import android.graphics.Color as AndroidColor
 
 /** Sites of the "Lib" group (MangaLib, HentaiLib, SlashLib) share one comments API. */
 private val LIB_HOSTS = listOf("mangalib", "hentailib", "slashlib", "yaoilib")
@@ -22,6 +29,41 @@ fun Source?.isLibSource(): Boolean {
     val host = runCatching { source.baseUrl.lowercase() }.getOrDefault("")
     return LIB_HOSTS.any { it in host || it in source.name.lowercase() }
 }
+
+data class Translation(val name: String, val chapterUrl: String, val isCurrent: Boolean)
+
+private const val MAX_PAGE_OFFSET = 3
+private const val COMPARED_PAGES = 6
+
+/** A 256-bit difference hash: whether each pixel of a 17x16 grey thumbnail is brighter than its right neighbour. */
+private fun differenceHash(bytes: ByteArray): LongArray? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= 64) sample *= 2
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+    val thumb = Bitmap.createScaledBitmap(bitmap, 17, 16, true)
+    val hash = LongArray(4)
+    for (y in 0 until 16) {
+        for (x in 0 until 16) {
+            if (luminance(thumb.getPixel(x, y)) > luminance(thumb.getPixel(x + 1, y))) {
+                val bit = y * 16 + x
+                hash[bit / 64] = hash[bit / 64] or (1L shl (bit % 64))
+            }
+        }
+    }
+    if (thumb !== bitmap) thumb.recycle()
+    bitmap.recycle()
+    return hash
+}
+
+private fun luminance(color: Int): Int =
+    (AndroidColor.red(color) * 299 + AndroidColor.green(color) * 587 + AndroidColor.blue(color) * 114) / 1000
+
+private fun hashDistance(a: LongArray, b: LongArray): Double =
+    a.indices.sumOf { java.lang.Long.bitCount(a[it] xor b[it]) } / 256.0
 
 enum class Gender { Male, Female, Unknown }
 
@@ -148,6 +190,72 @@ class LibCommentsRepository(private val source: HttpSource) {
             .also { chapterIds[chapterUrl] = it }
     }
 
+    /**
+     * The translations of [chapterUrl]'s chapter whose comments are kept apart, the current one marked; empty when
+     * there is only one, or all share their comments.
+     */
+    suspend fun getTranslations(chapterUrl: String): List<Translation> {
+        val url = "https://host$chapterUrl".toHttpUrl()
+        val slug = url.pathSegments.firstOrNull() ?: return emptyList()
+        val number = url.queryParameter("number")
+        val volume = url.queryParameter("volume")
+        val currentBranch = url.queryParameter("branch_id")
+        fun find(chapters: List<ChaptersResponse.ChapterDto>) =
+            chapters.firstOrNull { it.number == number && it.volume == volume }
+        val chapter = chapterLists[slug]?.let(::find)
+            ?: find(get<ChaptersResponse>("$API_DOMAIN/api/manga/$slug/chapters").data.also { chapterLists[slug] = it })
+            ?: return emptyList()
+        if (chapter.branches.size < 2) return emptyList()
+        val translations = chapter.branches.map { branch ->
+            val branchParam = branch.branchId?.let { "branch_id=$it&" }.orEmpty()
+            Translation(
+                name = branch.teams.firstOrNull()?.name ?: branch.user?.username ?: "Перевод",
+                chapterUrl = "/$slug/chapter?${branchParam}volume=$volume&number=$number",
+                isCurrent = branch.branchId?.toString() == currentBranch,
+            )
+        }.let { list ->
+            if (list.none { it.isCurrent }) list.mapIndexed { i, t -> t.copy(isCurrent = i == 0) } else list
+        }
+        val distinct = translations.distinctBy { getChapterId(it.chapterUrl) }
+        return if (distinct.size < 2) emptyList() else distinct
+    }
+
+    /**
+     * How many pages [otherUrl] is ahead of [chapterUrl], found by comparing their first pages: translators sometimes
+     * add or drop a credits page, and the art is the same under different text. 0 when it can't tell.
+     */
+    suspend fun getPageOffset(chapterUrl: String, otherUrl: String): Int = offsets.getOrPut("$chapterUrl|$otherUrl") {
+        val current = pageHashes(chapterUrl)
+        val other = pageHashes(otherUrl)
+        val scores = (-MAX_PAGE_OFFSET..MAX_PAGE_OFFSET).mapNotNull { offset ->
+            val distances = current.indices.mapNotNull { i ->
+                val a = current[i] ?: return@mapNotNull null
+                val b = other.getOrNull(i + offset) ?: return@mapNotNull null
+                hashDistance(a, b)
+            }
+            if (distances.size < 2) null else offset to distances.average()
+        }
+        val best = scores.minByOrNull { it.second } ?: return@getOrPut 0
+        val unshifted = scores.firstOrNull { it.first == 0 }?.second
+        // Keep pages as they are unless a shift clearly matches better.
+        if (unshifted != null && best.second > unshifted - 0.04) 0 else best.first
+    }
+
+    private suspend fun pageHashes(chapterUrl: String): List<LongArray?> {
+        val pages = source.getPageList(SChapter.create().apply { url = chapterUrl }).take(COMPARED_PAGES)
+        return pages.map { page ->
+            try {
+                page.imageUrl = source.getImageUrl(page)
+                val bytes = source.getImage(page).use { it.body.bytes() }
+                withContext(Dispatchers.Default) { differenceHash(bytes) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
     private suspend inline fun <reified T> get(url: String): T {
         val body = source.client.newCall(GET(url, source.headers)).awaitSuccess().use { it.body.string() }
         return json.decodeFromString(body)
@@ -155,6 +263,8 @@ class LibCommentsRepository(private val source: HttpSource) {
 
     private companion object {
         val chapterIds = ConcurrentHashMap<String, Long>()
+        val chapterLists = ConcurrentHashMap<String, List<ChaptersResponse.ChapterDto>>()
+        val offsets = ConcurrentHashMap<String, Int>()
         val genders = ConcurrentHashMap<Long, Gender>()
     }
 }
@@ -203,6 +313,25 @@ private fun threadReplies(root: CommentDto, replies: List<CommentDto>): List<Rep
     }
     visit(root.id, 1, emptyList(), emptyList())
     return result
+}
+
+@Serializable
+private class ChaptersResponse(val data: List<ChapterDto>) {
+    @Serializable
+    class ChapterDto(val number: String? = null, val volume: String? = null, val branches: List<Branch> = emptyList())
+
+    @Serializable
+    class Branch(
+        @SerialName("branch_id") val branchId: Int? = null,
+        val teams: List<Team> = emptyList(),
+        val user: User? = null,
+    )
+
+    @Serializable
+    class Team(val name: String = "")
+
+    @Serializable
+    class User(val username: String = "")
 }
 
 @Serializable

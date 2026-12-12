@@ -103,8 +103,9 @@ private fun PageCommentsSection(
                 )
             }
             if (expanded) {
-                val state = rememberPageCommentsState(repository, target.chapterUrl, target.pageNumber)
-                CommentsColumn(state)
+                TranslationComments(repository, target.chapterUrl, target.pageNumber) { state ->
+                    CommentsColumn(state)
+                }
             }
         }
     }

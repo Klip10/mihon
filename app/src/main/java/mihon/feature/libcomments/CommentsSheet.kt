@@ -15,14 +15,17 @@ fun CommentsSheet(
     onDismissRequest: () -> Unit,
 ) {
     AdaptiveSheet(onDismissRequest = onDismissRequest) {
-        val state = rememberPageCommentsState(repository, chapterUrl, pageNumber)
         Surface(color = commentsBackgroundColor()) {
-            CommentsList(
-                state = state,
+            TranslationComments(
+                repository = repository,
+                chapterUrl = chapterUrl,
+                pageNumber = pageNumber,
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(0.85f),
-            )
+            ) { state ->
+                CommentsList(state = state, modifier = Modifier.weight(1f))
+            }
         }
     }
 }
