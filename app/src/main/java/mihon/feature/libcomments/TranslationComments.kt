@@ -87,7 +87,9 @@ fun TranslationComments(
                         onClick = {
                             pick(if (translation.isCurrent) CommentsPreferences.TRANSLATION_CURRENT else translation.name)
                         },
-                        label = { Text(if (translation.isCurrent) "${translation.name} · этот" else translation.name) },
+                        label = {
+                            Text(if (translation.isCurrent) "${translation.name} · этот" else translation.name)
+                        },
                     )
                 }
             }
