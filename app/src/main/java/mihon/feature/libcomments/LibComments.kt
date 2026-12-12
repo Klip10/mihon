@@ -271,7 +271,12 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 
     private suspend fun pageHashes(chapterUrl: String): List<LongArray?> {
-        val pages = source.getPageList(SChapter.create().apply { url = chapterUrl }).take(COMPARED_PAGES)
+        val chapter = SChapter.create().apply {
+            url = chapterUrl
+            // Extensions read the name too, e.g. to spot paid chapters.
+            name = ""
+        }
+        val pages = source.getPageList(chapter).take(COMPARED_PAGES)
         return pages.map { page ->
             try {
                 page.imageUrl = source.getImageUrl(page)
