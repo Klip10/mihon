@@ -542,6 +542,7 @@ private fun CommentItem(
 }
 
 private const val SPOILER_SCHEME = "spoiler:"
+private const val HIDE_SPOILER_SCHEME = "hidespoiler:"
 
 // Relative image paths in comments point at the site's image host.
 private const val IMAGE_BASE_URL = "https://cover.imglib.info/"
@@ -566,7 +567,10 @@ private fun CommentText(html: String, imageHeaders: Headers) {
             .filter { spoiler -> spoiler.parents().none { it.hasClass("spoiler-node") } }
             .forEachIndexed { i, spoiler ->
                 if (i in revealed) {
-                    spoiler.unwrap()
+                    // Still a link, so a tap hides it again.
+                    val link = Element("a").attr("href", "$HIDE_SPOILER_SCHEME$i")
+                    link.appendChildren(spoiler.childNodes())
+                    spoiler.replaceWith(link)
                 } else {
                     val title = spoiler.attr("data-spoiler-text").ifBlank { "Спойлер" }
                     spoiler.replaceWith(
@@ -583,9 +587,12 @@ private fun CommentText(html: String, imageHeaders: Headers) {
             linkStyles = TextLinkStyles(style = hiddenStyle),
             linkInteractionListener = { link ->
                 val url = (link as? LinkAnnotation.Url)?.url ?: return@fromHtml
-                val spoiler = url.removePrefix(SPOILER_SCHEME).toIntOrNull()
-                if (url.startsWith(SPOILER_SCHEME) && spoiler != null) {
-                    revealed = revealed + spoiler
+                val shown = url.removePrefix(SPOILER_SCHEME).toIntOrNull()
+                val hidden = url.removePrefix(HIDE_SPOILER_SCHEME).toIntOrNull()
+                if (url.startsWith(SPOILER_SCHEME) && shown != null) {
+                    revealed = revealed + shown
+                } else if (url.startsWith(HIDE_SPOILER_SCHEME) && hidden != null) {
+                    revealed = revealed - hidden
                 } else {
                     uriHandler.openUri(url)
                 }
