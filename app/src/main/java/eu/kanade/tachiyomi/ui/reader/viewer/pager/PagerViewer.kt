@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.position
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import mihon.app.di.appGraph
+import mihon.feature.libcomments.containsTouch
 import tachiyomi.core.common.util.system.logcat
 import kotlin.math.min
 
@@ -203,7 +204,10 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     }
 
     private fun isOnComments(event: MotionEvent): Boolean =
-        pager.children.any { it is PagerPageCommentsContainer && it.isOnComments(event) }
+        pager.children
+            .filterIsInstance<PagerPageCommentsContainer>()
+            .firstOrNull { it.containsTouch(event) }
+            ?.downOnComments == true
 
     /**
      * Tells this viewer to set the given [chapters] as active. If the pager is currently idle,

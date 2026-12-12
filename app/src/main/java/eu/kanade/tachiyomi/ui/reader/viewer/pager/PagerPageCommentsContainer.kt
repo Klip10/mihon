@@ -71,7 +71,12 @@ class PagerPageCommentsContainer(
         }
     }
 
-    fun isOnComments(event: MotionEvent): Boolean = comments.contains(event)
+    /**
+     * Whether the last touch started on the comments. Taps reach the reader only after the double tap timeout, when
+     * a tap on the comments may already have changed their layout, so this is decided when the finger goes down.
+     */
+    var downOnComments = false
+        private set
 
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
@@ -88,6 +93,7 @@ class PagerPageCommentsContainer(
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                downOnComments = comments.contains(ev)
                 downX = ev.x
                 downY = ev.y
                 lastY = ev.y
