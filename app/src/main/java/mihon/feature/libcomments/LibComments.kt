@@ -17,6 +17,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -31,6 +33,10 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.ln
 import android.graphics.Color as AndroidColor
 
 /** Sites of the "Lib" group (MangaLib, HentaiLib, SlashLib) share one comments API. */
@@ -47,31 +53,101 @@ fun Source?.isLibSource(): Boolean {
 
 data class Translation(val name: String, val chapterUrl: String, val isCurrent: Boolean)
 
-private const val MAX_PAGE_OFFSET = 4
+private const val PARALLEL_IMAGES = 4
 private const val CACHE_TTL_MS = 10 * 60 * 1000L
-private const val COMPARED_PAGES = 8
+private const val COMPARED_PAGES = 10
 
-/** A 256-bit difference hash: whether each pixel of a 17x16 grey thumbnail is brighter than its right neighbour. */
-private fun differenceHash(bytes: ByteArray): LongArray? {
+/** What pages are compared by: a perceptual hash of the art, which ignores small changes like text, and its shape. */
+private class PageSignature(val hash: Long, val aspect: Double)
+
+private val DCT_COS = Array(8) { u -> DoubleArray(32) { x -> cos((2 * x + 1) * u * PI / 64) } }
+
+/** A pHash: the signs of the lowest frequencies of a 32x32 grey thumbnail against their median. */
+private fun pageSignature(bytes: ByteArray): PageSignature? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
-    while (bounds.outWidth / (sample * 2) >= 64) sample *= 2
+    while (bounds.outWidth / (sample * 2) >= 128) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
     val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: decodeOtherFormat(bytes) ?: return null
-    val thumb = Bitmap.createScaledBitmap(bitmap, 17, 16, true)
-    val hash = LongArray(4)
-    for (y in 0 until 16) {
-        for (x in 0 until 16) {
-            if (luminance(thumb.getPixel(x, y)) > luminance(thumb.getPixel(x + 1, y))) {
-                val bit = y * 16 + x
-                hash[bit / 64] = hash[bit / 64] or (1L shl (bit % 64))
-            }
-        }
-    }
+    val aspect = bitmap.width.toDouble() / bitmap.height
+    val thumb = Bitmap.createScaledBitmap(bitmap, 32, 32, true)
+    val pixels = IntArray(32 * 32)
+    thumb.getPixels(pixels, 0, 32, 0, 0, 32, 32)
     if (thumb !== bitmap) thumb.recycle()
     bitmap.recycle()
-    return hash
+    val grey = DoubleArray(pixels.size) { luminance(pixels[it]).toDouble() }
+    val frequencies = DoubleArray(64)
+    for (v in 0 until 8) {
+        for (u in 0 until 8) {
+            var sum = 0.0
+            for (y in 0 until 32) {
+                val cosY = DCT_COS[v][y]
+                for (x in 0 until 32) sum += grey[y * 32 + x] * DCT_COS[u][x] * cosY
+            }
+            frequencies[v * 8 + u] = sum
+        }
+    }
+    // The first one is the page's overall brightness, which says nothing about what's drawn.
+    val details = frequencies.drop(1)
+    val median = details.sorted()[details.size / 2]
+    var hash = 0L
+    details.forEachIndexed { i, value -> if (value > median) hash = hash or (1L shl i) }
+    return PageSignature(hash, aspect)
+}
+
+private fun pageDistance(a: PageSignature, b: PageSignature): Double =
+    java.lang.Long.bitCount(a.hash xor b.hash) / 63.0 + abs(ln(a.aspect / b.aspect))
+
+// Skipping a page costs less than pairing different art (about 0.5) and more than the same art (under 0.3).
+private const val SKIP_PAGE_COST = 0.35
+private const val SAME_PAGE_LIMIT = 0.3
+
+/**
+ * Lines two translations' pages up like a diff, so an extra cover or credits page on either side is skipped, and
+ * returns how many pages the other is ahead: the most common shift among the pairs that clearly match.
+ */
+private fun alignPages(mine: List<PageSignature?>, theirs: List<PageSignature?>): Int {
+    val n = mine.size
+    val m = theirs.size
+    if (n == 0 || m == 0) return 0
+    val distance = Array(n) { i ->
+        DoubleArray(m) { j ->
+            val a = mine[i]
+            val b = theirs[j]
+            if (a == null || b == null) SKIP_PAGE_COST else pageDistance(a, b)
+        }
+    }
+    val cost = Array(n + 1) { DoubleArray(m + 1) }
+    for (i in 1..n) cost[i][0] = i * SKIP_PAGE_COST
+    for (j in 1..m) cost[0][j] = j * SKIP_PAGE_COST
+    for (i in 1..n) {
+        for (j in 1..m) {
+            cost[i][j] = minOf(
+                cost[i - 1][j - 1] + distance[i - 1][j - 1],
+                cost[i - 1][j] + SKIP_PAGE_COST,
+                cost[i][j - 1] + SKIP_PAGE_COST,
+            )
+        }
+    }
+    val shifts = mutableListOf<Int>()
+    var i = n
+    var j = m
+    while (i > 0 && j > 0) {
+        when (cost[i][j]) {
+            cost[i - 1][j - 1] + distance[i - 1][j - 1] -> {
+                if (distance[i - 1][j - 1] < SAME_PAGE_LIMIT) shifts += j - i
+                i--
+                j--
+            }
+            cost[i - 1][j] + SKIP_PAGE_COST -> i--
+            else -> j--
+        }
+    }
+    return shifts.groupingBy { it }.eachCount()
+        .maxWithOrNull(compareBy<Map.Entry<Int, Int>> { it.value }.thenByDescending { abs(it.key) })
+        ?.key
+        ?: 0
 }
 
 /** Formats Android can't decode itself, like AVIF on older versions, through the reader's own decoder. */
@@ -91,9 +167,6 @@ private fun decodeOtherFormat(bytes: ByteArray): Bitmap? = try {
 
 private fun luminance(color: Int): Int =
     (AndroidColor.red(color) * 299 + AndroidColor.green(color) * 587 + AndroidColor.blue(color) * 114) / 1000
-
-private fun hashDistance(a: LongArray, b: LongArray): Double =
-    a.indices.sumOf { java.lang.Long.bitCount(a[it] xor b[it]) } / 256.0
 
 enum class Gender { Male, Female, Unknown }
 
@@ -369,44 +442,45 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 
     /**
-     * How many pages [otherUrl] is ahead of [chapterUrl], found by comparing their first pages: translators sometimes
-     * add or drop a credits page, and the art is the same under different text. 0 when it can't tell.
+     * How many pages [otherUrl] is ahead of [chapterUrl], found by lining up their first pages by their art:
+     * translators add or drop cover and credits pages, and the art is the same under different text.
      */
     suspend fun getPageOffset(chapterUrl: String, otherUrl: String): Int = offsets.getOrPut("$chapterUrl|$otherUrl") {
-        val current = pageHashes(chapterUrl)
-        val other = pageHashes(otherUrl)
-        val scores = (-MAX_PAGE_OFFSET..MAX_PAGE_OFFSET).mapNotNull { offset ->
-            val distances = current.indices.mapNotNull { i ->
-                val a = current[i] ?: return@mapNotNull null
-                val b = other.getOrNull(i + offset) ?: return@mapNotNull null
-                hashDistance(a, b)
-            }
-            if (distances.size < 2) null else offset to distances.average()
+        coroutineScope {
+            val mine = async { pageSignatures(chapterUrl) }
+            val theirs = async { pageSignatures(otherUrl) }
+            val (a, b) = mine.await() to theirs.await()
+            withContext(Dispatchers.Default) { alignPages(a, b) }
         }
-        val best = scores.minByOrNull { it.second } ?: return@getOrPut 0
-        val unshifted = scores.firstOrNull { it.first == 0 }?.second
-        // Keep pages as they are unless a shift clearly matches better.
-        if (unshifted != null && best.second > unshifted - 0.04) 0 else best.first
     }
 
-    private suspend fun pageHashes(chapterUrl: String): List<LongArray?> {
+    // Images go around the extension's client too, which takes three a second, so pages download in parallel.
+    private val imageClient by lazy {
+        source.client.newBuilder()
+            .apply { interceptors().clear() }
+            .dispatcher(Dispatcher().apply { maxRequestsPerHost = PARALLEL_IMAGES })
+            .build()
+    }
+
+    private suspend fun pageSignatures(chapterUrl: String): List<PageSignature?> = coroutineScope {
         val chapter = SChapter.create().apply {
             url = chapterUrl
             // Extensions read the name too, e.g. to spot paid chapters.
             name = ""
         }
-        val pages = source.getPageList(chapter).take(COMPARED_PAGES)
-        return pages.map { page ->
-            try {
-                page.imageUrl = source.getImageUrl(page)
-                val bytes = source.getImage(page).use { it.body.bytes() }
-                withContext(Dispatchers.Default) { differenceHash(bytes) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                null
+        source.getPageList(chapter).take(COMPARED_PAGES).map { page ->
+            async {
+                try {
+                    val imageUrl = page.imageUrl ?: source.getImageUrl(page)
+                    val bytes = imageClient.newCall(GET(imageUrl, imageHeaders)).awaitSuccess().use { it.body.bytes() }
+                    withContext(Dispatchers.Default) { pageSignature(bytes) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
             }
-        }
+        }.awaitAll()
     }
 
     private suspend inline fun <reified T> get(url: String): T {
