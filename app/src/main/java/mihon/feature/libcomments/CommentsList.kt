@@ -179,13 +179,14 @@ fun rememberCombinedCommentsState(
     translations: List<Translation>,
     chapterUrl: String,
     pageNumber: Int,
+    pages: Map<String, Int>,
 ): PageCommentsState {
     val scope = rememberCoroutineScope()
     val preferences = rememberCommentsPreferences()
-    val state = remember(translations, chapterUrl, pageNumber) {
+    val state = remember(translations, chapterUrl, pageNumber, pages) {
         val title = "Комментарии · стр. $pageNumber · все переводы"
         PageCommentsState(repository, title, scope, preferences) { sort, listPage ->
-            repository.getCombinedPageComments(translations, chapterUrl, pageNumber, sort, listPage)
+            repository.getCombinedPageComments(translations, chapterUrl, pageNumber, pages, sort, listPage)
         }
     }
     LaunchedEffect(state) { state.reload() }

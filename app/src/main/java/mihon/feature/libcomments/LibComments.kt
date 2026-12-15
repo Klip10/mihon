@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.core.graphics.createBitmap
+import ca.mpreg.imagedecoder.ImageDecoder
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.source.Source
@@ -27,6 +29,7 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
 import android.graphics.Color as AndroidColor
 
@@ -44,19 +47,18 @@ fun Source?.isLibSource(): Boolean {
 
 data class Translation(val name: String, val chapterUrl: String, val isCurrent: Boolean)
 
-private const val MAX_PAGE_OFFSET = 3
+private const val MAX_PAGE_OFFSET = 4
 private const val CACHE_TTL_MS = 10 * 60 * 1000L
-private const val COMPARED_PAGES = 6
+private const val COMPARED_PAGES = 8
 
 /** A 256-bit difference hash: whether each pixel of a 17x16 grey thumbnail is brighter than its right neighbour. */
 private fun differenceHash(bytes: ByteArray): LongArray? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth <= 0) return null
     var sample = 1
     while (bounds.outWidth / (sample * 2) >= 64) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
-    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: decodeOtherFormat(bytes) ?: return null
     val thumb = Bitmap.createScaledBitmap(bitmap, 17, 16, true)
     val hash = LongArray(4)
     for (y in 0 until 16) {
@@ -70,6 +72,21 @@ private fun differenceHash(bytes: ByteArray): LongArray? {
     if (thumb !== bitmap) thumb.recycle()
     bitmap.recycle()
     return hash
+}
+
+/** Formats Android can't decode itself, like AVIF on older versions, through the reader's own decoder. */
+private fun decodeOtherFormat(bytes: ByteArray): Bitmap? = try {
+    ImageDecoder.open(ByteArrayInputStream(bytes)).use { decoder ->
+        if (decoder.isHdr) return null
+        decoder.decode(null, (decoder.width / 64).coerceAtLeast(1)).use { frame ->
+            createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888).also {
+                frame.image.rewind()
+                it.copyPixelsFromBuffer(frame.image)
+            }
+        }
+    }
+} catch (e: Exception) {
+    null
 }
 
 private fun luminance(color: Int): Int =
@@ -176,10 +193,13 @@ class LibCommentsRepository(private val source: HttpSource) {
                 }
                 val other = translations.firstOrNull { !it.isCurrent && it.name == choice }
                 when {
-                    choice == CommentsPreferences.TRANSLATION_ALL && translations.isNotEmpty() ->
-                        getCombinedPageComments(translations, chapterUrl, pageNumber, sort, 1)
+                    choice == CommentsPreferences.TRANSLATION_ALL && translations.isNotEmpty() -> {
+                        val pages = translations.filter { !it.isCurrent }
+                            .associate { it.chapterUrl to matchingPage(chapterUrl, pageNumber, it) }
+                        getCombinedPageComments(translations, chapterUrl, pageNumber, pages, sort, 1)
+                    }
                     other != null -> {
-                        val page = pageNumber + getPageOffset(chapterUrl, other.chapterUrl)
+                        val page = matchingPage(chapterUrl, pageNumber, other)
                         if (page >= 1) getPageComments(other.chapterUrl, page, sort, 1)
                     }
                     else -> getPageComments(chapterUrl, pageNumber, sort, 1)
@@ -309,30 +329,43 @@ class LibCommentsRepository(private val source: HttpSource) {
     }
 
     /**
-     * Comments of every translation in [translations] for the page matching [pageNumber] of [chapterUrl], merged in
-     * [sort] order and tagged with their translation.
+     * Comments of every translation in [translations] merged in [sort] order and tagged with their translation:
+     * the current one's for [pageNumber], the others' for the page [pages] gives them by chapter URL.
      */
     suspend fun getCombinedPageComments(
         translations: List<Translation>,
         chapterUrl: String,
         pageNumber: Int,
+        pages: Map<String, Int>,
         sort: CommentSort,
         listPage: Int,
     ): CommentsPage {
-        val pages = translations.map { translation ->
-            val offset = if (translation.isCurrent) 0 else getPageOffset(chapterUrl, translation.chapterUrl)
-            val page = (pageNumber + offset).takeIf { it >= 1 }
+        val results = translations.map { translation ->
+            val page = (if (translation.isCurrent) pageNumber else pages[translation.chapterUrl])
+                ?.takeIf { it >= 1 }
                 ?: return@map CommentsPage(emptyList(), hasNextPage = false)
-            val result = getPageComments(translation.chapterUrl, page, sort, listPage)
+            val url = if (translation.isCurrent) chapterUrl else translation.chapterUrl
+            val result = getPageComments(url, page, sort, listPage)
             result.copy(comments = result.comments.map { it.copy(translation = translation.name) })
         }
-        val merged = pages.flatMap { it.comments }.let { comments ->
+        val merged = results.flatMap { it.comments }.let { comments ->
             when (sort) {
                 CommentSort.Popular -> comments.sortedByDescending { it.comment.likes }
                 CommentSort.New -> comments.sortedByDescending { it.comment.createdAtMillis }
             }
         }
-        return CommentsPage(merged, hasNextPage = pages.any { it.hasNextPage })
+        return CommentsPage(merged, hasNextPage = results.any { it.hasNextPage })
+    }
+
+    /** The page of [other] that matches [pageNumber] of [chapterUrl], with the reader's own correction. */
+    suspend fun matchingPage(chapterUrl: String, pageNumber: Int, other: Translation): Int =
+        pageNumber + getPageOffset(chapterUrl, other.chapterUrl) + manualShift(chapterUrl, other.chapterUrl)
+
+    /** The reader's correction to the automatic match between two translations, kept while the app runs. */
+    fun manualShift(chapterUrl: String, otherUrl: String): Int = manualShifts["$chapterUrl|$otherUrl"] ?: 0
+
+    fun setManualShift(chapterUrl: String, otherUrl: String, shift: Int) {
+        manualShifts["$chapterUrl|$otherUrl"] = shift
     }
 
     /**
@@ -387,6 +420,7 @@ class LibCommentsRepository(private val source: HttpSource) {
         val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val chapterLists = ConcurrentHashMap<String, List<ChaptersResponse.ChapterDto>>()
         val offsets = ConcurrentHashMap<String, Int>()
+        val manualShifts = ConcurrentHashMap<String, Int>()
         val genders = ConcurrentHashMap<Long, Gender>()
     }
 }

@@ -16,7 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -99,36 +99,53 @@ fun TranslationComments(
                 }
             }
         }
-        if (combined) {
-            content(rememberCombinedCommentsState(repository, translations, chapterUrl, pageNumber))
-        } else if (other == null) {
+        val compared = when {
+            combined -> translations.filter { !it.isCurrent }
+            other != null -> listOf(other)
+            else -> emptyList()
+        }
+        if (compared.isEmpty()) {
             content(rememberPageCommentsState(repository, chapterUrl, pageNumber))
         } else {
-            OtherTranslationComments(repository, chapterUrl, other, pageNumber, content)
+            MatchedTranslations(repository, chapterUrl, pageNumber, compared) { pages ->
+                if (combined) {
+                    content(rememberCombinedCommentsState(repository, translations, chapterUrl, pageNumber, pages))
+                } else {
+                    val page = pages.getValue(compared.single().chapterUrl).coerceAtLeast(1)
+                    content(rememberPageCommentsState(repository, compared.single().chapterUrl, page))
+                }
+            }
         }
     }
 }
 
+/**
+ * Finds which page of each of [translations] matches [pageNumber], shows it with buttons to correct it, and gives
+ * [content] those pages by chapter URL.
+ */
 @Composable
-private fun ColumnScope.OtherTranslationComments(
+private fun ColumnScope.MatchedTranslations(
     repository: LibCommentsRepository,
     chapterUrl: String,
-    other: Translation,
     pageNumber: Int,
-    content: @Composable ColumnScope.(PageCommentsState) -> Unit,
+    translations: List<Translation>,
+    content: @Composable ColumnScope.(Map<String, Int>) -> Unit,
 ) {
-    val offset by produceState<Int?>(null, other.chapterUrl) {
-        value = try {
-            repository.getPageOffset(chapterUrl, other.chapterUrl)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            0
+    val autoOffsets by produceState<Map<String, Int>?>(null, chapterUrl, translations) {
+        value = translations.associate { translation ->
+            val offset = try {
+                repository.getPageOffset(chapterUrl, translation.chapterUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                0
+            }
+            translation.chapterUrl to offset
         }
     }
-    var manualShift by remember(other.chapterUrl) { mutableIntStateOf(0) }
-    val autoOffset = offset
-    if (autoOffset == null) {
+    val manual = remember(chapterUrl) { mutableStateMapOf<String, Int>() }
+    val offsets = autoOffsets
+    if (offsets == null) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(16.dp),
@@ -142,22 +159,35 @@ private fun ColumnScope.OtherTranslationComments(
         }
         return
     }
-    val shift = autoOffset + manualShift
-    val theirPage = (pageNumber + shift).coerceAtLeast(1)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(horizontal = 16.dp),
-    ) {
-        Text(
-            text = buildString {
-                append("Их стр. $theirPage")
-                if (shift != 0) append(" (сдвиг ${if (shift > 0) "+" else ""}$shift)")
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(onClick = { if (theirPage > 1) manualShift-- }) { Text("−1") }
-        TextButton(onClick = { manualShift++ }) { Text("+1") }
+    val pages = translations.associate { translation ->
+        val shift = manual[translation.chapterUrl] ?: repository.manualShift(chapterUrl, translation.chapterUrl)
+        translation.chapterUrl to pageNumber + offsets.getValue(translation.chapterUrl) + shift
     }
-    content(rememberPageCommentsState(repository, other.chapterUrl, theirPage))
+    translations.forEach { translation ->
+        val page = pages.getValue(translation.chapterUrl)
+        val shift = page - pageNumber
+        fun correct(by: Int) {
+            val current = manual[translation.chapterUrl] ?: repository.manualShift(chapterUrl, translation.chapterUrl)
+            val newShift = current + by
+            manual[translation.chapterUrl] = newShift
+            repository.setManualShift(chapterUrl, translation.chapterUrl, newShift)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            Text(
+                text = buildString {
+                    if (translations.size > 1) append("${translation.name}: ")
+                    append(if (page >= 1) "их стр. $page" else "нет такой страницы")
+                    if (shift != 0) append(" (сдвиг ${if (shift > 0) "+" else ""}$shift)")
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { if (page > 0) correct(-1) }) { Text("−1") }
+            TextButton(onClick = { correct(1) }) { Text("+1") }
+        }
+    }
+    content(pages)
 }
