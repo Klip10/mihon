@@ -15,9 +15,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import mihon.data.cache.ChapterCache
+import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Loader used to load chapters from an online source.
@@ -183,7 +188,8 @@ internal class HttpPageLoader(
             chunkProcessJob = scope.launch {
                 for (chunk in chunks) {
                     val jobs = chunk.mapNotNull { page -> launchLoadOnce(page) }
-                    jobs.joinAll()
+                    // A slow page keeps loading, but doesn't hold up the pages after it.
+                    withTimeoutOrNull(CHUNK_WAIT_MS) { jobs.joinAll() }
                 }
             }
         }
@@ -225,17 +231,7 @@ internal class HttpPageLoader(
             }
             val imageUrl = page.imageUrl!!
 
-            val file = chapterCache.getImageFile(imageUrl).takeUnless { force } ?: run {
-                val live = page.downloadStream
-                page.status = Page.State.DownloadImage
-                try {
-                    chapterCache.putImage(imageUrl, source.getImage(page), live)
-                        .also { live?.finish() }
-                } catch (e: Throwable) {
-                    live?.finish(e)
-                    throw e
-                }
-            }
+            val file = chapterCache.getImageFile(imageUrl).takeUnless { force } ?: downloadImage(page, imageUrl)
 
             page.downloadStream = null
             page.stream = {
@@ -260,6 +256,41 @@ internal class HttpPageLoader(
             page.status = Page.State.Error(e)
         }
     }
+
+    /**
+     * Downloads [page]'s image into the cache. A download that gets no answer or stops sending data is dropped and
+     * tried again on a new connection, which usually reaches a server that answers at once, instead of waiting on
+     * the stuck one for minutes.
+     */
+    private suspend fun downloadImage(page: ReaderPage, imageUrl: String): File {
+        page.status = Page.State.DownloadImage
+        var attempt = 1
+        while (true) {
+            val live = page.downloadStream
+            try {
+                val response = withTimeoutOrNull(RESPONSE_TIMEOUT_MS) { source.getImage(page) }
+                    ?: throw SocketTimeoutException("No answer in ${RESPONSE_TIMEOUT_MS / 1000} s")
+                // Applies to each read, so it fails a stalled download, not a large one that keeps coming.
+                response.body.source().timeout().timeout(STALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                return chapterCache.putImage(imageUrl, response, live).also { live?.finish() }
+            } catch (e: IOException) {
+                live?.finish(e)
+                if (attempt >= MAX_DOWNLOAD_ATTEMPTS) throw e
+                // What it got so far is gone; the page shows from the cache once a retry is done.
+                page.downloadStream = null
+                // The dropped download left its connection idle; closing idle ones makes the retry open a new one.
+                source.client.connectionPool.evictAll()
+                attempt++
+            } catch (e: Throwable) {
+                live?.finish(e)
+                throw e
+            }
+        }
+    }
 }
 
 private const val LIMITED_PAGES_AHEAD = 4
+private const val CHUNK_WAIT_MS = 10_000L
+private const val RESPONSE_TIMEOUT_MS = 15_000L
+private const val STALL_TIMEOUT_MS = 8_000L
+private const val MAX_DOWNLOAD_ATTEMPTS = 4
